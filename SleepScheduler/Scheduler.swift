@@ -1,0 +1,210 @@
+import Foundation
+import AppKit
+
+/// Figures out the next (sleep, wake) pair of Dates based on the user's per-day schedule,
+/// then installs them with `pmset schedule`. Re-runs on launch, on wake, and hourly.
+final class Scheduler {
+    static let shared = Scheduler()
+    private init() {}
+
+    private let store = ScheduleStore.shared
+    // Persisted so relaunches don't reinstall (and re-prompt) an already-installed pair.
+    private var lastInstalledKey: String {
+        get { UserDefaults.standard.string(forKey: Keys.lastInstalledKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: Keys.lastInstalledKey) }
+    }
+
+    private enum Keys {
+        static let lastInstalledKey = "SleepScheduler.lastInstalledKey"
+    }
+
+    private static let minimumLeadTimeSeconds: TimeInterval = 120
+
+    func replanIfNeeded() {
+        guard store.isEnabled else {
+            // If user disabled scheduling, clear any pending events we installed.
+            clearOurScheduledEvents()
+            lastInstalledKey = ""
+            return
+        }
+
+        guard let (sleepAt, wakeAt) = nextSleepAndWake(from: Date()) else {
+            store.appendLog("No upcoming sleep/wake — all days disabled.")
+            return
+        }
+
+        // Dedup: don't reinstall the same pair.
+        let key = "\(Int(sleepAt.timeIntervalSince1970))_\(Int(wakeAt.timeIntervalSince1970))"
+        if key == lastInstalledKey { return }
+
+        install(sleepAt: sleepAt, wakeAt: wakeAt) { [weak self] success, message in
+            guard let self else { return }
+            if success {
+                self.lastInstalledKey = key
+                let msg = "Scheduled sleep \(Self.fmt(sleepAt)) → wake \(Self.fmt(wakeAt))"
+                self.store.appendLog(msg)
+                EventLog.shared.log(.scheduled, detail: "sleep=\(Self.fmt(sleepAt))  wake=\(Self.fmt(wakeAt))")
+            } else {
+                self.store.appendLog("Failed to schedule: \(message)")
+                EventLog.shared.log(.scheduled, detail: "FAILED: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+    }
+
+    // MARK: - Planning
+
+    /// Given "now", find the next sleep time (today or later) and the matching wake time.
+    /// Wake is on the same calendar day if wakeMinutes > sleepMinutes, otherwise the next day.
+    func nextSleepAndWake(from now: Date) -> (Date, Date)? {
+        let cal = Calendar.current
+
+        // Look up to 8 days ahead to find an enabled day.
+        for offset in 0..<8 {
+            guard let candidateDay = cal.date(byAdding: .day, value: offset, to: now) else { continue }
+            let weekdayRaw = cal.component(.weekday, from: candidateDay)
+            guard let weekday = Weekday(rawValue: weekdayRaw) else { continue }
+
+            let sched = store.schedule(for: weekday)
+            guard sched.enabled else { continue }
+
+            // Build the sleep Date for this candidate day.
+            var comps = cal.dateComponents([.year, .month, .day], from: candidateDay)
+            comps.hour = sched.sleepMinutes / 60
+            comps.minute = sched.sleepMinutes % 60
+            comps.second = 0
+            guard let sleepDate = cal.date(from: comps) else { continue }
+
+            // Skip if sleep time has already passed (we need at least 2 min lead time).
+            if sleepDate.timeIntervalSince(now) < Self.minimumLeadTimeSeconds { continue }
+
+            // Wake: same day if wakeMinutes > sleepMinutes, else next day.
+            var wakeComps = cal.dateComponents([.year, .month, .day], from: candidateDay)
+            if sched.wakeMinutes > sched.sleepMinutes {
+                wakeComps.hour = sched.wakeMinutes / 60
+                wakeComps.minute = sched.wakeMinutes % 60
+                wakeComps.second = 0
+                guard let wakeDate = cal.date(from: wakeComps) else { continue }
+                return (sleepDate, wakeDate)
+            } else {
+                guard let nextDay = cal.date(byAdding: .day, value: 1, to: candidateDay) else { continue }
+                var nextComps = cal.dateComponents([.year, .month, .day], from: nextDay)
+                nextComps.hour = sched.wakeMinutes / 60
+                nextComps.minute = sched.wakeMinutes % 60
+                nextComps.second = 0
+                guard let wakeDate = cal.date(from: nextComps) else { continue }
+                return (sleepDate, wakeDate)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - pmset plumbing
+
+    private static let df: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd/yy HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func fmt(_ d: Date) -> String { df.string(from: d) }
+
+    private func install(sleepAt: Date, wakeAt: Date, completion: @escaping (Bool, String) -> Void) {
+        // Compose: cancel our prior "SleepScheduler" events, then add new sleep + wakeorpoweron.
+        // pmset `schedule cancelall` owner-filter requires the same owner string.
+        // We use "SleepScheduler" as the owner so we only clear our own events.
+        let owner = "SleepScheduler"
+        let sleepStr = Self.df.string(from: sleepAt)
+        let wakeStr  = Self.df.string(from: wakeAt)
+
+        let script = """
+        /usr/bin/pmset schedule cancelall sleep "\(owner)" 2>/dev/null; \
+        /usr/bin/pmset schedule cancelall wakeorpoweron "\(owner)" 2>/dev/null; \
+        /usr/bin/pmset schedule sleep "\(sleepStr)" "\(owner)" && \
+        /usr/bin/pmset schedule wakeorpoweron "\(wakeStr)" "\(owner)"
+        """
+        runAsAdmin(shell: script, completion: completion)
+    }
+
+    private func clearOurScheduledEvents() {
+        let owner = "SleepScheduler"
+        let script = """
+        /usr/bin/pmset schedule cancelall sleep "\(owner)" 2>/dev/null; \
+        /usr/bin/pmset schedule cancelall wakeorpoweron "\(owner)" 2>/dev/null; \
+        true
+        """
+        runAsAdmin(shell: script) { [weak self] ok, msg in
+            if ok {
+                self?.store.appendLog("Cleared scheduled events.")
+                EventLog.shared.log(.cleared, detail: "Scheduled events cleared (app paused)")
+            } else {
+                self?.store.appendLog("Clear failed: \(msg)")
+                EventLog.shared.log(.cleared, detail: "FAILED: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+    }
+
+    /// Runs a shell command with admin privileges via osascript. The user will be
+    /// prompted for their password the first time; the prompt is cached briefly by macOS.
+    private func runAsAdmin(shell: String, completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Escape double quotes and backslashes for AppleScript string literal.
+            let escaped = shell
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let applescript = "do shell script \"\(escaped)\" with administrator privileges"
+
+            let task = Process()
+            task.launchPath = "/usr/bin/osascript"
+            task.arguments = ["-e", applescript]
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            task.standardOutput = outPipe
+            task.standardError  = errPipe
+
+            do {
+                try task.run()
+                task.waitUntilExit()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: outData, encoding: .utf8) ?? ""
+                let err = String(data: errData, encoding: .utf8) ?? ""
+
+                DispatchQueue.main.async {
+                    if task.terminationStatus == 0 {
+                        completion(true, out)
+                    } else {
+                        completion(false, err.isEmpty ? "exit \(task.terminationStatus)" : err)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(false, error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // MARK: - Test helpers
+
+    /// Read current `pmset -g sched` output for display.
+    func readCurrentSchedule(completion: @escaping (String) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let task = Process()
+            task.launchPath = "/usr/bin/pmset"
+            task.arguments = ["-g", "sched"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            do {
+                try task.run()
+                task.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                DispatchQueue.main.async { completion(out) }
+            } catch {
+                DispatchQueue.main.async { completion("Error: \(error.localizedDescription)") }
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      App Sandbox is DISABLED because we shell out to /usr/bin/osascript
+      to request admin privileges for pmset. A sandboxed app cannot do that
+      without a privileged helper tool (SMJobBless), which is out of scope
+      for a minimal personal utility.
+    -->
+    <key>com.apple.security.app-sandbox</key>
+    <false/>
+</dict>
+</plist>
