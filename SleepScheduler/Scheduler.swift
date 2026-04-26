@@ -15,7 +15,26 @@ final class Scheduler {
     }
 
     private enum Keys {
-        static let lastInstalledKey = "SleepScheduler.lastInstalledKey"
+        static let lastInstalledKey    = "SleepScheduler.lastInstalledKey"
+        static let lastInstalledSleepAt = "SleepScheduler.lastInstalledSleepAt"
+        static let lastInstalledWakeAt  = "SleepScheduler.lastInstalledWakeAt"
+    }
+
+    /// The sleep and wake times of the pair we last installed, persisted across relaunches.
+    /// Used to detect when we're inside an active sleep window so we can skip replanning.
+    private var lastInstalledSleepAt: Date? {
+        get {
+            let t = UserDefaults.standard.double(forKey: Keys.lastInstalledSleepAt)
+            return t > 0 ? Date(timeIntervalSince1970: t) : nil
+        }
+        set { UserDefaults.standard.set(newValue?.timeIntervalSince1970 ?? 0, forKey: Keys.lastInstalledSleepAt) }
+    }
+    private var lastInstalledWakeAt: Date? {
+        get {
+            let t = UserDefaults.standard.double(forKey: Keys.lastInstalledWakeAt)
+            return t > 0 ? Date(timeIntervalSince1970: t) : nil
+        }
+        set { UserDefaults.standard.set(newValue?.timeIntervalSince1970 ?? 0, forKey: Keys.lastInstalledWakeAt) }
     }
 
     private static let minimumLeadTimeSeconds: TimeInterval = 120
@@ -25,10 +44,23 @@ final class Scheduler {
             // If user disabled scheduling, clear any pending events we installed.
             clearOurScheduledEvents()
             lastInstalledKey = ""
+            lastInstalledSleepAt = nil
+            lastInstalledWakeAt  = nil
             return
         }
 
-        guard let (sleepAt, wakeAt) = nextSleepAndWake(from: Date()) else {
+        // If we're currently inside an active sleep window (between the last installed
+        // sleep and wake times), there's nothing to do — and more importantly, we must
+        // NOT call osascript because the Mac is asleep / in a dark wake and nobody is
+        // around to approve an admin-password prompt.
+        let now = Date()
+        if let sleepAt = lastInstalledSleepAt, let wakeAt = lastInstalledWakeAt,
+           now >= sleepAt && now < wakeAt {
+            EventLog.shared.log(.scheduled, detail: "Skipped replan — inside sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))")
+            return
+        }
+
+        guard let (sleepAt, wakeAt) = nextSleepAndWake(from: now) else {
             store.appendLog("No upcoming sleep/wake — all days disabled.")
             return
         }
@@ -40,7 +72,9 @@ final class Scheduler {
         install(sleepAt: sleepAt, wakeAt: wakeAt) { [weak self] success, message in
             guard let self else { return }
             if success {
-                self.lastInstalledKey = key
+                self.lastInstalledKey    = key
+                self.lastInstalledSleepAt = sleepAt
+                self.lastInstalledWakeAt  = wakeAt
                 let msg = "Scheduled sleep \(Self.fmt(sleepAt)) → wake \(Self.fmt(wakeAt))"
                 self.store.appendLog(msg)
                 EventLog.shared.log(.scheduled, detail: "sleep=\(Self.fmt(sleepAt))  wake=\(Self.fmt(wakeAt))")
