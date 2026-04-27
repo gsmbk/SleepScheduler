@@ -48,6 +48,7 @@ final class Scheduler {
             lastInstalledWakeAt  = nil
             return
         }
+        backfillLastInstalledWindowIfNeeded()
 
         // If we're currently inside an active sleep window (between the last installed
         // sleep and wake times), there's nothing to do — and more importantly, we must
@@ -67,7 +68,11 @@ final class Scheduler {
 
         // Dedup: don't reinstall the same pair.
         let key = "\(Int(sleepAt.timeIntervalSince1970))_\(Int(wakeAt.timeIntervalSince1970))"
-        if key == lastInstalledKey { return }
+        if key == lastInstalledKey {
+            lastInstalledSleepAt = sleepAt
+            lastInstalledWakeAt  = wakeAt
+            return
+        }
 
         install(sleepAt: sleepAt, wakeAt: wakeAt) { [weak self] success, message in
             guard let self else { return }
@@ -83,6 +88,21 @@ final class Scheduler {
                 EventLog.shared.log(.scheduled, detail: "FAILED: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
         }
+    }
+
+    /// Newer builds persist the last installed sleep/wake dates separately from the
+    /// dedupe key. If a user upgrades after a schedule was already installed, only the
+    /// key exists. Recover the dates so the dark-wake guard works that same night.
+    private func backfillLastInstalledWindowIfNeeded() {
+        guard lastInstalledSleepAt == nil || lastInstalledWakeAt == nil else { return }
+
+        let parts = lastInstalledKey.split(separator: "_")
+        guard parts.count == 2,
+              let sleepEpoch = TimeInterval(parts[0]),
+              let wakeEpoch = TimeInterval(parts[1]) else { return }
+
+        lastInstalledSleepAt = Date(timeIntervalSince1970: sleepEpoch)
+        lastInstalledWakeAt  = Date(timeIntervalSince1970: wakeEpoch)
     }
 
     // MARK: - Planning
