@@ -34,10 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Plan on launch.
         Scheduler.shared.replanIfNeeded()
 
-        // Replan once an hour as a safety net.
-        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
-            Scheduler.shared.replanIfNeeded()
-        }
+        // Do not replan hourly. Timers can fire during macOS dark wakes while the
+        // user is asleep, which can surface an unattended admin-password prompt.
+        // We replan on launch, explicit UI changes, and real wake notifications.
     }
 
     @objc private func willSleep(_ note: Notification) {

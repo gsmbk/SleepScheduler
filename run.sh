@@ -17,6 +17,7 @@ if [[ "${1:-}" != "--no-build" ]]; then
     -configuration Release \
     -derivedDataPath "$BUILD_DIR" \
     build | grep -E "(error:|warning:|BUILD (SUCCEEDED|FAILED))"
+  rm -rf "$APP"
   cp -R "$BUILD_DIR/Build/Products/Release/SleepScheduler.app" "$APP"
   echo "Installed → $APP"
 fi

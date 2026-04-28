@@ -39,6 +39,17 @@ final class Scheduler {
 
     private static let minimumLeadTimeSeconds: TimeInterval = 120
 
+    private struct RecurringSchedule {
+        let sleepWeekdays: String
+        let wakeWeekdays: String
+        let sleepMinutes: Int
+        let wakeMinutes: Int
+
+        var key: String {
+            "repeat:\(sleepWeekdays)|\(wakeWeekdays)|\(sleepMinutes)|\(wakeMinutes)"
+        }
+    }
+
     func replanIfNeeded() {
         guard store.isEnabled else {
             // If user disabled scheduling, clear any pending events we installed.
@@ -49,15 +60,42 @@ final class Scheduler {
             return
         }
         backfillLastInstalledWindowIfNeeded()
+        let now = Date()
+
+        // Guard based on the configured schedule itself, not persisted install state.
+        // This prevents any admin prompt during dark wakes even if UserDefaults state
+        // is stale, missing, or from an older build.
+        if let (sleepAt, wakeAt) = configuredSleepWindow(containing: now) {
+            EventLog.shared.log(.scheduled, detail: "Skipped replan — inside configured sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))")
+            return
+        }
 
         // If we're currently inside an active sleep window (between the last installed
         // sleep and wake times), there's nothing to do — and more importantly, we must
         // NOT call osascript because the Mac is asleep / in a dark wake and nobody is
         // around to approve an admin-password prompt.
-        let now = Date()
         if let sleepAt = lastInstalledSleepAt, let wakeAt = lastInstalledWakeAt,
            now >= sleepAt && now < wakeAt {
             EventLog.shared.log(.scheduled, detail: "Skipped replan — inside sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))")
+            return
+        }
+        if let recurring = recurringScheduleIfPossible() {
+            if recurring.key == lastInstalledKey { return }
+
+            installRecurring(recurring) { [weak self] success, message in
+                guard let self else { return }
+                if success {
+                    self.lastInstalledKey = recurring.key
+                    self.lastInstalledSleepAt = nil
+                    self.lastInstalledWakeAt  = nil
+                    let msg = "Installed repeating schedule sleep \(recurring.sleepWeekdays) \(Self.clock(recurring.sleepMinutes)) → wake \(recurring.wakeWeekdays) \(Self.clock(recurring.wakeMinutes))"
+                    self.store.appendLog(msg)
+                    EventLog.shared.log(.scheduled, detail: msg)
+                } else {
+                    self.store.appendLog("Failed to install repeating schedule: \(message)")
+                    EventLog.shared.log(.scheduled, detail: "FAILED repeat: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+            }
             return
         }
 
@@ -90,6 +128,32 @@ final class Scheduler {
         }
     }
 
+    private static func clock(_ minutes: Int) -> String {
+        String(format: "%02d:%02d:00", minutes / 60, minutes % 60)
+    }
+
+    private static func weekday(after weekday: Weekday) -> Weekday {
+        Weekday(rawValue: weekday.rawValue == 7 ? 1 : weekday.rawValue + 1)!
+    }
+
+    private static func pmsetWeekdays(_ weekdays: [Weekday]) -> String {
+        let unique = Set(weekdays)
+        return [.mon, .tue, .wed, .thu, .fri, .sat, .sun]
+            .filter { unique.contains($0) }
+            .map { weekday in
+                switch weekday {
+                case .mon: return "M"
+                case .tue: return "T"
+                case .wed: return "W"
+                case .thu: return "R"
+                case .fri: return "F"
+                case .sat: return "S"
+                case .sun: return "U"
+                }
+            }
+            .joined()
+    }
+
     /// Newer builds persist the last installed sleep/wake dates separately from the
     /// dedupe key. If a user upgrades after a schedule was already installed, only the
     /// key exists. Recover the dates so the dark-wake guard works that same night.
@@ -103,6 +167,80 @@ final class Scheduler {
 
         lastInstalledSleepAt = Date(timeIntervalSince1970: sleepEpoch)
         lastInstalledWakeAt  = Date(timeIntervalSince1970: wakeEpoch)
+    }
+
+    /// Returns a recurring pmset schedule when all enabled days use the same sleep/wake
+    /// times. This avoids nightly one-shot reinstalls and therefore avoids unattended
+    /// admin-password prompts.
+    private func recurringScheduleIfPossible() -> RecurringSchedule? {
+        let enabled: [(Weekday, DaySchedule)] = Weekday.allCases.compactMap { weekday in
+            let sched = store.schedule(for: weekday)
+            return sched.enabled ? (weekday, sched) : nil
+        }
+        guard let first = enabled.first else { return nil }
+        guard enabled.allSatisfy({
+            $0.1.sleepMinutes == first.1.sleepMinutes &&
+            $0.1.wakeMinutes == first.1.wakeMinutes
+        }) else {
+            return nil
+        }
+
+        let sleepDays = enabled.map(\.0)
+        let wakeDays = enabled.map { weekday, sched in
+            sched.wakeMinutes > sched.sleepMinutes ? weekday : Self.weekday(after: weekday)
+        }
+
+        return RecurringSchedule(
+            sleepWeekdays: Self.pmsetWeekdays(sleepDays),
+            wakeWeekdays: Self.pmsetWeekdays(wakeDays),
+            sleepMinutes: first.1.sleepMinutes,
+            wakeMinutes: first.1.wakeMinutes
+        )
+    }
+
+    /// Returns the configured sleep window containing `now`, if any. This is independent
+    /// of what was last installed in pmset, so it remains safe across app upgrades and
+    /// stale UserDefaults.
+    private func configuredSleepWindow(containing now: Date) -> (Date, Date)? {
+        let cal = Calendar.current
+
+        for offset in -1...0 {
+            guard let candidateDay = cal.date(byAdding: .day, value: offset, to: now) else { continue }
+            let weekdayRaw = cal.component(.weekday, from: candidateDay)
+            guard let weekday = Weekday(rawValue: weekdayRaw) else { continue }
+            let sched = store.schedule(for: weekday)
+            guard sched.enabled else { continue }
+            guard let window = sleepWindow(startingOn: candidateDay, schedule: sched) else { continue }
+            if now >= window.0 && now < window.1 { return window }
+        }
+
+        return nil
+    }
+
+    private func sleepWindow(startingOn day: Date, schedule sched: DaySchedule) -> (Date, Date)? {
+        let cal = Calendar.current
+
+        var sleepComps = cal.dateComponents([.year, .month, .day], from: day)
+        sleepComps.hour = sched.sleepMinutes / 60
+        sleepComps.minute = sched.sleepMinutes % 60
+        sleepComps.second = 0
+        guard let sleepDate = cal.date(from: sleepComps) else { return nil }
+
+        let wakeDay: Date
+        if sched.wakeMinutes > sched.sleepMinutes {
+            wakeDay = day
+        } else {
+            guard let nextDay = cal.date(byAdding: .day, value: 1, to: day) else { return nil }
+            wakeDay = nextDay
+        }
+
+        var wakeComps = cal.dateComponents([.year, .month, .day], from: wakeDay)
+        wakeComps.hour = sched.wakeMinutes / 60
+        wakeComps.minute = sched.wakeMinutes % 60
+        wakeComps.second = 0
+        guard let wakeDate = cal.date(from: wakeComps) else { return nil }
+
+        return (sleepDate, wakeDate)
     }
 
     // MARK: - Planning
@@ -164,27 +302,35 @@ final class Scheduler {
     static func fmt(_ d: Date) -> String { df.string(from: d) }
 
     private func install(sleepAt: Date, wakeAt: Date, completion: @escaping (Bool, String) -> Void) {
-        // Compose: cancel our prior "SleepScheduler" events, then add new sleep + wakeorpoweron.
-        // pmset `schedule cancelall` owner-filter requires the same owner string.
-        // We use "SleepScheduler" as the owner so we only clear our own events.
+        // Compose: clear prior schedules, then add new sleep + wakeorpoweron.
+        // pmset's owner-filtered cancel syntax does not reliably remove duplicates,
+        // so we clear scheduled events before installing the next pair.
         let owner = "SleepScheduler"
         let sleepStr = Self.df.string(from: sleepAt)
         let wakeStr  = Self.df.string(from: wakeAt)
 
         let script = """
-        /usr/bin/pmset schedule cancelall sleep "\(owner)" 2>/dev/null; \
-        /usr/bin/pmset schedule cancelall wakeorpoweron "\(owner)" 2>/dev/null; \
+        /usr/bin/pmset repeat cancel 2>/dev/null; \
+        /usr/bin/pmset schedule cancelall 2>/dev/null; \
         /usr/bin/pmset schedule sleep "\(sleepStr)" "\(owner)" && \
         /usr/bin/pmset schedule wakeorpoweron "\(wakeStr)" "\(owner)"
         """
         runAsAdmin(shell: script, completion: completion)
     }
 
-    private func clearOurScheduledEvents() {
-        let owner = "SleepScheduler"
+    private func installRecurring(_ recurring: RecurringSchedule, completion: @escaping (Bool, String) -> Void) {
         let script = """
-        /usr/bin/pmset schedule cancelall sleep "\(owner)" 2>/dev/null; \
-        /usr/bin/pmset schedule cancelall wakeorpoweron "\(owner)" 2>/dev/null; \
+        /usr/bin/pmset repeat cancel 2>/dev/null; \
+        /usr/bin/pmset schedule cancelall 2>/dev/null; \
+        /usr/bin/pmset repeat sleep \(recurring.sleepWeekdays) \(Self.clock(recurring.sleepMinutes)) wakeorpoweron \(recurring.wakeWeekdays) \(Self.clock(recurring.wakeMinutes))
+        """
+        runAsAdmin(shell: script, completion: completion)
+    }
+
+    private func clearOurScheduledEvents() {
+        let script = """
+        /usr/bin/pmset repeat cancel 2>/dev/null; \
+        /usr/bin/pmset schedule cancelall 2>/dev/null; \
         true
         """
         runAsAdmin(shell: script) { [weak self] ok, msg in
