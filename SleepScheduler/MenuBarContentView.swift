@@ -6,6 +6,18 @@ struct MenuBarContentView: View {
     @State private var nextPair: String = "—"
     @State private var logTail: String = ""
     @State private var isReplanning = false
+    @State private var schedulerStatus: StatusBadge = .idle
+
+    private struct StatusBadge {
+        let title: String
+        let detail: String?
+        let tone: Color
+        let timestamp: Date
+
+        static var idle: StatusBadge {
+            StatusBadge(title: "Idle", detail: nil, tone: .secondary, timestamp: Date())
+        }
+    }
 
     private static let nextPairFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -55,6 +67,9 @@ struct MenuBarContentView: View {
             Toggle("", isOn: $store.isEnabled)
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .accessibilityLabel("Scheduler active")
+                .accessibilityValue(store.isEnabled ? "On" : "Off")
+                .accessibilityHint("Turns automatic sleep scheduling on or off")
         }
     }
 
@@ -94,7 +109,26 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh")
+                .accessibilityLabel("Refresh schedule status")
+                .accessibilityHint("Refreshes next event, installed system schedule, and recent log preview")
             }
+            Group {
+                Text(schedulerStatus.title)
+                    .font(.caption)
+                    .foregroundStyle(schedulerStatus.tone)
+                if let detail = schedulerStatus.detail {
+                    Text("\(detail) • \(Self.statusTimeFormatter.string(from: schedulerStatus.timestamp))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else {
+                    Text(Self.statusTimeFormatter.string(from: schedulerStatus.timestamp))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Scheduler status")
             if !store.lastActionLog.isEmpty {
                 ScrollView {
                     Text(store.lastActionLog)
@@ -142,8 +176,10 @@ struct MenuBarContentView: View {
                 Spacer()
                 Button("Reveal") { EventLog.shared.revealInFinder() }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Reveal event log in Finder")
                 Button("Open") { EventLog.shared.openInDefaultEditor() }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Open full event log")
                 Button {
                     refreshLogTail()
                 } label: {
@@ -151,6 +187,7 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh log preview")
+                .accessibilityLabel("Refresh event log preview")
             }
             ScrollView {
                 Text(logTail.isEmpty ? "(no events yet)" : logTail)
@@ -168,15 +205,17 @@ struct MenuBarContentView: View {
         HStack {
             Button(isReplanning ? "Scheduling…" : "Apply now") {
                 isReplanning = true
-                Scheduler.shared.replanIfNeeded()
-                refreshNextPair()
-                refreshPmset()
-                refreshLogTail()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                schedulerStatus = StatusBadge(title: "Scheduling...", detail: nil, tone: .blue, timestamp: Date())
+                Scheduler.shared.replanIfNeeded { outcome in
+                    schedulerStatus = statusBadge(from: outcome)
+                    refreshNextPair()
+                    refreshPmset()
+                    refreshLogTail()
                     isReplanning = false
                 }
             }
             .disabled(!store.isEnabled || isReplanning)
+            .accessibilityHint("Installs or refreshes the next sleep and wake schedule")
             Spacer()
             Text(versionBuildText)
                 .font(.caption2.monospaced())
@@ -184,6 +223,7 @@ struct MenuBarContentView: View {
             Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
+            .accessibilityHint("Closes Sleep Scheduler")
         }
     }
 
@@ -194,6 +234,44 @@ struct MenuBarContentView: View {
         let buildDate = info?["SleepSchedulerBuildDate"] as? String ?? ""
         let displayDate = buildDate.isEmpty || buildDate.hasPrefix("$(") ? "unknown build date" : buildDate
         return "v\(version) (\(build)) • \(displayDate)"
+    }
+
+    private static let statusTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMMM d, yy HH:mm:ss"
+        return f
+    }()
+
+    private func statusBadge(from outcome: Scheduler.ReplanOutcome) -> StatusBadge {
+        switch outcome {
+        case .skipped(let message):
+            return StatusBadge(
+                title: "No changes needed",
+                detail: compact(message),
+                tone: .secondary,
+                timestamp: Date()
+            )
+        case .succeeded(let message):
+            return StatusBadge(
+                title: "Schedule updated",
+                detail: compact(message),
+                tone: .green,
+                timestamp: Date()
+            )
+        case .failed(let message):
+            return StatusBadge(
+                title: "Update failed",
+                detail: compact(message),
+                tone: .red,
+                timestamp: Date()
+            )
+        }
+    }
+
+    private func compact(_ message: String) -> String {
+        let clean = message.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.count <= 120 { return clean }
+        return String(clean.prefix(117)) + "..."
     }
 }
 

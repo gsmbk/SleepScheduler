@@ -2,12 +2,15 @@ import Foundation
 import AppKit
 
 /// Figures out the next (sleep, wake) pair of Dates based on the user's per-day schedule,
-/// then installs them with `pmset schedule`. Re-runs on launch, on wake, and hourly.
+/// then installs them with `pmset schedule`. Re-runs on launch, on wake, and schedule changes.
 final class Scheduler {
     static let shared = Scheduler()
     private init() {}
 
     private let store = ScheduleStore.shared
+    private var replanInFlight = false
+    private var replanPending = false
+    private var replanCompletions: [(ReplanOutcome) -> Void] = []
     // Persisted so relaunches don't reinstall (and re-prompt) an already-installed pair.
     private var lastInstalledKey: String {
         get { UserDefaults.standard.string(forKey: Keys.lastInstalledKey) ?? "" }
@@ -50,10 +53,61 @@ final class Scheduler {
         }
     }
 
-    func replanIfNeeded() {
+    enum ReplanOutcome {
+        case skipped(String)
+        case succeeded(String)
+        case failed(String)
+    }
+
+    func replanIfNeeded(completion: ((ReplanOutcome) -> Void)? = nil) {
+        if Thread.isMainThread {
+            enqueueReplan(completion: completion)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.enqueueReplan(completion: completion)
+            }
+        }
+    }
+
+    private func enqueueReplan(completion: ((ReplanOutcome) -> Void)?) {
+        if let completion {
+            replanCompletions.append(completion)
+        }
+        guard !replanInFlight else {
+            replanPending = true
+            return
+        }
+        runReplan()
+    }
+
+    private func finishReplan(_ outcome: ReplanOutcome) {
+        let completions = replanCompletions
+        replanCompletions.removeAll()
+        for completion in completions {
+            completion(outcome)
+        }
+        replanInFlight = false
+        if replanPending {
+            replanPending = false
+            runReplan()
+        }
+    }
+
+    private func runReplan() {
+        replanInFlight = true
         guard store.isEnabled else {
             // If user disabled scheduling, clear any pending events we installed.
-            clearOurScheduledEvents()
+            clearOurScheduledEvents { [weak self] ok, msg in
+                guard let self else { return }
+                self.lastInstalledKey = ""
+                self.lastInstalledSleepAt = nil
+                self.lastInstalledWakeAt  = nil
+                if ok {
+                    self.finishReplan(.succeeded("Scheduling paused and events cleared."))
+                } else {
+                    self.finishReplan(.failed("Pause requested, but clear failed: \(msg)"))
+                }
+            }
             lastInstalledKey = ""
             lastInstalledSleepAt = nil
             lastInstalledWakeAt  = nil
@@ -66,7 +120,9 @@ final class Scheduler {
         // This prevents any admin prompt during dark wakes even if UserDefaults state
         // is stale, missing, or from an older build.
         if let (sleepAt, wakeAt) = configuredSleepWindow(containing: now) {
-            EventLog.shared.log(.scheduled, detail: "Skipped replan — inside configured sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))")
+            let msg = "Skipped replan — inside configured sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))"
+            EventLog.shared.log(.scheduled, detail: msg)
+            finishReplan(.skipped(msg))
             return
         }
 
@@ -76,11 +132,16 @@ final class Scheduler {
         // around to approve an admin-password prompt.
         if let sleepAt = lastInstalledSleepAt, let wakeAt = lastInstalledWakeAt,
            now >= sleepAt && now < wakeAt {
-            EventLog.shared.log(.scheduled, detail: "Skipped replan — inside sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))")
+            let msg = "Skipped replan — inside sleep window (\(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt)))"
+            EventLog.shared.log(.scheduled, detail: msg)
+            finishReplan(.skipped(msg))
             return
         }
         if let recurring = recurringScheduleIfPossible() {
-            if recurring.key == lastInstalledKey { return }
+            if recurring.key == lastInstalledKey {
+                finishReplan(.skipped("Schedule already installed."))
+                return
+            }
 
             installRecurring(recurring) { [weak self] success, message in
                 guard let self else { return }
@@ -91,16 +152,32 @@ final class Scheduler {
                     let msg = "Installed repeating schedule sleep \(recurring.sleepWeekdays) \(Self.clock(recurring.sleepMinutes)) → wake \(recurring.wakeWeekdays) \(Self.clock(recurring.wakeMinutes))"
                     self.store.appendLog(msg)
                     EventLog.shared.log(.scheduled, detail: msg)
+                    self.finishReplan(.succeeded(msg))
                 } else {
                     self.store.appendLog("Failed to install repeating schedule: \(message)")
                     EventLog.shared.log(.scheduled, detail: "FAILED repeat: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    self.finishReplan(.failed("Failed to install repeating schedule: \(message)"))
                 }
             }
             return
         }
 
         guard let (sleepAt, wakeAt) = nextSleepAndWake(from: now) else {
-            store.appendLog("No upcoming sleep/wake — all days disabled.")
+            clearOurScheduledEvents { [weak self] ok, msg in
+                guard let self else { return }
+                self.lastInstalledKey = ""
+                self.lastInstalledSleepAt = nil
+                self.lastInstalledWakeAt  = nil
+                if ok {
+                    let log = "No upcoming sleep/wake — all days disabled. Cleared installed events."
+                    self.store.appendLog(log)
+                    self.finishReplan(.succeeded(log))
+                } else {
+                    let log = "No upcoming sleep/wake — all days disabled, but clear failed: \(msg)"
+                    self.store.appendLog(log)
+                    self.finishReplan(.failed(log))
+                }
+            }
             return
         }
 
@@ -109,6 +186,7 @@ final class Scheduler {
         if key == lastInstalledKey {
             lastInstalledSleepAt = sleepAt
             lastInstalledWakeAt  = wakeAt
+            finishReplan(.skipped("Schedule already installed."))
             return
         }
 
@@ -121,9 +199,11 @@ final class Scheduler {
                 let msg = "Scheduled sleep \(Self.fmt(sleepAt)) → wake \(Self.fmt(wakeAt))"
                 self.store.appendLog(msg)
                 EventLog.shared.log(.scheduled, detail: "sleep=\(Self.fmt(sleepAt))  wake=\(Self.fmt(wakeAt))")
+                self.finishReplan(.succeeded(msg))
             } else {
                 self.store.appendLog("Failed to schedule: \(message)")
                 EventLog.shared.log(.scheduled, detail: "FAILED: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+                self.finishReplan(.failed("Failed to schedule: \(message)"))
             }
         }
     }
@@ -272,15 +352,27 @@ final class Scheduler {
     /// Given "now", find the next sleep time (today or later) and the matching wake time.
     /// Wake is on the same calendar day if wakeMinutes > sleepMinutes, otherwise the next day.
     func nextSleepAndWake(from now: Date, minimumLeadTimeSeconds: TimeInterval = Scheduler.minimumLeadTimeSeconds) -> (Date, Date)? {
-        let cal = Calendar.current
+        Self.nextSleepAndWake(
+            from: now,
+            days: store.days,
+            minimumLeadTimeSeconds: minimumLeadTimeSeconds
+        )
+    }
 
+    static func nextSleepAndWake(
+        from now: Date,
+        days: [Weekday: DaySchedule],
+        minimumLeadTimeSeconds: TimeInterval = Scheduler.minimumLeadTimeSeconds,
+        calendar: Calendar = .current
+    ) -> (Date, Date)? {
+        let cal = calendar
         // Look up to 8 days ahead to find an enabled day.
         for offset in 0..<8 {
             guard let candidateDay = cal.date(byAdding: .day, value: offset, to: now) else { continue }
             let weekdayRaw = cal.component(.weekday, from: candidateDay)
             guard let weekday = Weekday(rawValue: weekdayRaw) else { continue }
 
-            let sched = store.schedule(for: weekday)
+            let sched = days[weekday] ?? .defaultSchedule()
             guard sched.enabled else { continue }
 
             // Build the sleep Date for this candidate day.
@@ -351,7 +443,7 @@ final class Scheduler {
         runAsAdmin(shell: script, completion: completion)
     }
 
-    private func clearOurScheduledEvents() {
+    private func clearOurScheduledEvents(completion: ((Bool, String) -> Void)? = nil) {
         let script = """
         /usr/bin/pmset repeat cancel 2>/dev/null; \
         /usr/bin/pmset schedule cancelall 2>/dev/null; \
@@ -365,6 +457,7 @@ final class Scheduler {
                 self?.store.appendLog("Clear failed: \(msg)")
                 EventLog.shared.log(.cleared, detail: "FAILED: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
+            completion?(ok, msg)
         }
     }
 

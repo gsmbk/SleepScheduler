@@ -5,8 +5,8 @@ A minimal SwiftUI menu bar app for macOS that puts your Mac to sleep on a per-we
 ## How it works
 
 Under the hood it uses macOS's built-in `pmset` utility to schedule one-time
-`sleep` and `wakeorpoweron` events. On launch, on system wake, and once an hour
-as a safety net, the app looks at your per-day schedule, finds the next sleep
+`sleep` and `wakeorpoweron` events. On launch, on system wake, and on explicit
+schedule changes, the app looks at your per-day schedule, finds the next sleep
 and matching wake time, and installs them. Because `pmset schedule` requires
 root, the app uses AppleScript (`do shell script ... with administrator
 privileges`) so you're prompted for your admin password the first time each
@@ -53,7 +53,7 @@ The menu has **Reveal** (opens Finder at the file) and **Open** (opens it in you
 
 ## Files
 
-- `SleepSchedulerApp.swift` — MenuBarExtra entry point, wake/sleep observers, hourly safety replan.
+- `SleepSchedulerApp.swift` — MenuBarExtra entry point, wake/sleep observers, and force-sleep timer setup.
 - `MenuBarContentView.swift` — SwiftUI UI for the popover (toggle, 7-day editor, status, log viewer).
 - `ScheduleStore.swift` — `ObservableObject` that persists the per-day config in `UserDefaults`.
 - `Scheduler.swift` — figures out next sleep/wake and shells out to `pmset` via `osascript`.
@@ -61,6 +61,7 @@ The menu has **Reveal** (opens Finder at the file) and **Open** (opens it in you
 
 ## Caveats
 
+- **Global schedule cleanup.** This app intentionally runs `pmset schedule cancelall` and `pmset repeat cancel` before installing its own schedule. If you use other tools that install `pmset` events, they can be removed.
 - **Mac mini sleep ≠ shutdown.** `pmset sleep` puts the machine into sleep mode; power draw drops dramatically (a few watts), and thermal load effectively goes to zero. If you want a full shutdown instead, change `sleep` to `shutdown` in `Scheduler.swift` — but then Perplexity Computer won't resume until the Mac is powered on again (and `wakeorpoweron` will handle that).
 - **Perplexity Computer during sleep.** While the Mac sleeps, any work the agent is doing on the local machine pauses. Cloud connectors and scheduled cron jobs that run in the cloud will still execute.
 - **Battery/AC.** `pmset schedule` works on AC power. A Mac mini is always on AC, so that's fine for your case.
