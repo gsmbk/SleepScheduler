@@ -11,11 +11,13 @@ BUILD_DIR="$(dirname "$0")/.build"
 
 if [[ "${1:-}" != "--no-build" ]]; then
   echo "Building Release…"
+  BUILD_DATE="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   xcodebuild \
     -project "$PROJECT" \
     -scheme SleepScheduler \
     -configuration Release \
     -derivedDataPath "$BUILD_DIR" \
+    SLEEP_SCHEDULER_BUILD_DATE="$BUILD_DATE" \
     build | grep -E "(error:|warning:|BUILD (SUCCEEDED|FAILED))"
   rm -rf "$APP"
   cp -R "$BUILD_DIR/Build/Products/Release/SleepScheduler.app" "$APP"

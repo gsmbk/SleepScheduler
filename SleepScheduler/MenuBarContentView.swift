@@ -178,10 +178,22 @@ struct MenuBarContentView: View {
             }
             .disabled(!store.isEnabled || isReplanning)
             Spacer()
+            Text(versionBuildText)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
             Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
         }
+    }
+
+    private var versionBuildText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        let buildDate = info?["SleepSchedulerBuildDate"] as? String ?? ""
+        let displayDate = buildDate.isEmpty || buildDate.hasPrefix("$(") ? "unknown build date" : buildDate
+        return "v\(version) (\(build)) • \(displayDate)"
     }
 }
 

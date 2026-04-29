@@ -26,5 +26,7 @@
     <string>Copyright © 2026. All rights reserved.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Sleep Scheduler uses AppleScript to request admin privileges for pmset, which schedules system sleep and wake.</string>
+    <key>SleepSchedulerBuildDate</key>
+    <string>$(SLEEP_SCHEDULER_BUILD_DATE)</string>
 </dict>
 </plist>
