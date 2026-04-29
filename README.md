@@ -8,8 +8,7 @@ Under the hood it uses macOS's built-in `pmset` utility to schedule one-time
 `sleep` and `wakeorpoweron` events. On launch, on system wake, and on explicit
 schedule changes, the app looks at your per-day schedule, finds the next sleep
 and matching wake time, and installs them. Because `pmset schedule` requires
-root, the app uses AppleScript (`do shell script ... with administrator
-privileges`) so you're prompted for your admin password the first time each
+root, the app uses AppleScript (`do shell script ... with administrator privileges`) so you're prompted for your admin password the first time each
 session — macOS caches the credential briefly after that.
 
 A key limitation of `pmset repeat` is that it only supports one pair of
@@ -72,3 +71,4 @@ The menu has **Reveal** (opens Finder at the file) and **Open** (opens it in you
 - Turn the main toggle off — the app calls `pmset schedule cancelall` for its own events.
 - To verify: run `pmset -g sched` in Terminal.
 - To nuke all scheduled events manually: `sudo pmset repeat cancel && sudo pmset schedule cancelall`.
+

@@ -33,3 +33,4 @@ When reporting a bug, include:
 - Steps to reproduce
 - `pmset -g sched` output
 - Relevant lines from `~/Library/Logs/SleepScheduler/events.log`
+

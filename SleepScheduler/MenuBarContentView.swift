@@ -229,11 +229,9 @@ struct MenuBarContentView: View {
 
     private var versionBuildText: String {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info?["CFBundleVersion"] as? String ?? "?"
         let buildDate = info?["SleepSchedulerBuildDate"] as? String ?? ""
-        let displayDate = buildDate.isEmpty || buildDate.hasPrefix("$(") ? "unknown build date" : buildDate
-        return "v\(version) (\(build)) • \(displayDate)"
+        let displayDate = formattedBuildDate(from: buildDate)
+        return "Built \(displayDate)"
     }
 
     private static let statusTimeFormatter: DateFormatter = {
@@ -272,6 +270,43 @@ struct MenuBarContentView: View {
         let clean = message.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.count <= 120 { return clean }
         return String(clean.prefix(117)) + "..."
+    }
+
+    private func formattedBuildDate(from raw: String) -> String {
+        guard !raw.isEmpty, !raw.hasPrefix("$(") else {
+            return "unknown build date"
+        }
+        guard let parsed = Self.buildDateInputFormatter.date(from: raw) else {
+            return raw
+        }
+        let month = Self.buildDateOutputFormatter.string(from: parsed)
+        let day = Calendar.current.component(.day, from: parsed)
+        let year = Calendar.current.component(.year, from: parsed)
+        return "\(month) \(day)\(Self.ordinalSuffix(for: day)), \(year)"
+    }
+
+    private static let buildDateInputFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss zzz"
+        return f
+    }()
+
+    private static let buildDateOutputFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMMM"
+        return f
+    }()
+
+    private static func ordinalSuffix(for day: Int) -> String {
+        let teens = day % 100
+        if teens >= 11 && teens <= 13 { return "th" }
+        switch day % 10 {
+        case 1: return "st"
+        case 2: return "nd"
+        case 3: return "rd"
+        default: return "th"
+        }
     }
 }
 
