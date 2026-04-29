@@ -245,9 +245,33 @@ final class Scheduler {
 
     // MARK: - Planning
 
+    /// Sleep immediately if we are inside a configured sleep window. This intentionally
+    /// does not request admin privileges; `pmset sleepnow` is a direct user sleep request
+    /// and acts as a stricter companion to the repeating pmset schedule.
+    func forceSleepNowIfDue() {
+        let now = Date()
+        guard store.isEnabled,
+              let (sleepAt, wakeAt) = configuredSleepWindow(containing: now) else {
+            return
+        }
+
+        store.appendLog("Requesting immediate sleep for scheduled window \(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt))")
+        EventLog.shared.log(.scheduled, detail: "Requesting immediate sleep via pmset sleepnow for \(Self.fmt(sleepAt)) → \(Self.fmt(wakeAt))")
+        runSleepNow { [weak self] success, message in
+            if !success {
+                self?.store.appendLog("Immediate sleep request failed: \(message)")
+                EventLog.shared.log(.scheduled, detail: "FAILED sleepnow: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+    }
+
+    func nextSleepTimeForForceTimer(from now: Date = Date()) -> Date? {
+        nextSleepAndWake(from: now, minimumLeadTimeSeconds: 0)?.0
+    }
+
     /// Given "now", find the next sleep time (today or later) and the matching wake time.
     /// Wake is on the same calendar day if wakeMinutes > sleepMinutes, otherwise the next day.
-    func nextSleepAndWake(from now: Date) -> (Date, Date)? {
+    func nextSleepAndWake(from now: Date, minimumLeadTimeSeconds: TimeInterval = Scheduler.minimumLeadTimeSeconds) -> (Date, Date)? {
         let cal = Calendar.current
 
         // Look up to 8 days ahead to find an enabled day.
@@ -267,7 +291,7 @@ final class Scheduler {
             guard let sleepDate = cal.date(from: comps) else { continue }
 
             // Skip if sleep time has already passed (we need at least 2 min lead time).
-            if sleepDate.timeIntervalSince(now) < Self.minimumLeadTimeSeconds { continue }
+            if sleepDate.timeIntervalSince(now) < minimumLeadTimeSeconds { continue }
 
             // Wake: same day if wakeMinutes > sleepMinutes, else next day.
             var wakeComps = cal.dateComponents([.year, .month, .day], from: candidateDay)
@@ -340,6 +364,40 @@ final class Scheduler {
             } else {
                 self?.store.appendLog("Clear failed: \(msg)")
                 EventLog.shared.log(.cleared, detail: "FAILED: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+    }
+
+    private func runSleepNow(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            task.launchPath = "/usr/bin/pmset"
+            task.arguments = ["sleepnow"]
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            task.standardOutput = outPipe
+            task.standardError  = errPipe
+
+            do {
+                try task.run()
+                task.waitUntilExit()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: outData, encoding: .utf8) ?? ""
+                let err = String(data: errData, encoding: .utf8) ?? ""
+
+                DispatchQueue.main.async {
+                    if task.terminationStatus == 0 {
+                        completion(true, out)
+                    } else {
+                        completion(false, err.isEmpty ? "exit \(task.terminationStatus)" : err)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(false, error.localizedDescription)
+                }
             }
         }
     }

@@ -18,6 +18,7 @@ struct SleepSchedulerApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var forceSleepTimer: Timer?
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hide from Dock entirely — menu bar only.
         NSApp.setActivationPolicy(.accessory)
@@ -30,9 +31,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        name: NSWorkspace.willSleepNotification, object: nil)
         nc.addObserver(self, selector: #selector(didWake),
                        name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(scheduleDidChange),
+                                               name: .sleepSchedulerScheduleDidChange, object: nil)
 
         // Plan on launch.
         Scheduler.shared.replanIfNeeded()
+        scheduleForceSleepTimer()
 
         // Do not replan hourly. Timers can fire during macOS dark wakes while the
         // user is asleep, which can surface an unattended admin-password prompt.
@@ -47,5 +51,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EventLog.shared.log(.wake, detail: "System woke up")
         // After the Mac wakes up, install the next sleep/wake pair.
         Scheduler.shared.replanIfNeeded()
+        scheduleForceSleepTimer()
+    }
+
+    @objc private func scheduleDidChange(_ note: Notification) {
+        scheduleForceSleepTimer()
+    }
+
+    private func scheduleForceSleepTimer() {
+        forceSleepTimer?.invalidate()
+        forceSleepTimer = nil
+
+        guard ScheduleStore.shared.isEnabled,
+              let sleepAt = Scheduler.shared.nextSleepTimeForForceTimer() else {
+            return
+        }
+
+        let delay = max(1, sleepAt.timeIntervalSinceNow)
+        forceSleepTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Scheduler.shared.forceSleepNowIfDue()
+            self?.scheduleForceSleepTimer()
+        }
     }
 }

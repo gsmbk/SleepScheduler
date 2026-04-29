@@ -31,6 +31,10 @@ enum Weekday: Int, CaseIterable, Identifiable, Codable {
     }
 }
 
+extension Notification.Name {
+    static let sleepSchedulerScheduleDidChange = Notification.Name("SleepScheduler.scheduleDidChange")
+}
+
 /// A single day's schedule. If `enabled` is false, the Mac is not put to sleep on this day.
 struct DaySchedule: Codable, Equatable {
     var enabled: Bool
@@ -53,6 +57,7 @@ final class ScheduleStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: Keys.enabled)
             Scheduler.shared.replanIfNeeded()
+            NotificationCenter.default.post(name: .sleepSchedulerScheduleDidChange, object: nil)
         }
     }
 
@@ -60,6 +65,7 @@ final class ScheduleStore: ObservableObject {
         didSet {
             persistDays()
             scheduleDebouncedReplan()
+            NotificationCenter.default.post(name: .sleepSchedulerScheduleDidChange, object: nil)
         }
     }
 
