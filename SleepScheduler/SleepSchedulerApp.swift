@@ -1,27 +1,30 @@
 import SwiftUI
+import AppKit
 
 @main
 struct SleepSchedulerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var store = ScheduleStore.shared
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarContentView()
-                .environmentObject(store)
-        } label: {
-            // Moon icon in the menu bar. Changes to a filled moon when schedule is active.
-            Image(systemName: store.isEnabled ? "moon.fill" : "moon")
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let store = ScheduleStore.shared
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
     private var forceSleepTimer: Timer?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hide from Dock entirely — menu bar only.
         NSApp.setActivationPolicy(.accessory)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.configureStatusItem()
+        }
 
         EventLog.shared.log(.appLaunch, detail: "SleepScheduler started")
 
@@ -55,7 +58,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func scheduleDidChange(_ note: Notification) {
+        updateStatusItemIcon()
         scheduleForceSleepTimer()
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        if popover?.isShown == true {
+            popover?.performClose(sender)
+            return
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 410, height: 620)
+        popover.contentViewController = NSHostingController(
+            rootView: MenuBarContentView()
+                .environmentObject(store)
+        )
+        self.popover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    private func configureStatusItem() {
+        guard statusItem == nil else { return }
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(togglePopover(_:))
+        statusItem.button?.toolTip = "Sleep Scheduler"
+        statusItem.isVisible = true
+        self.statusItem = statusItem
+        updateStatusItemIcon()
+    }
+
+    private func updateStatusItemIcon() {
+        let image = NSImage(
+            systemSymbolName: store.isEnabled ? "moon.fill" : "moon",
+            accessibilityDescription: "Sleep Scheduler"
+        )
+        image?.isTemplate = true
+        statusItem?.button?.image = image
+        statusItem?.button?.title = ""
+        statusItem?.button?.imagePosition = .imageOnly
+        statusItem?.length = NSStatusItem.squareLength
     }
 
     private func scheduleForceSleepTimer() {

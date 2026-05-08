@@ -216,6 +216,9 @@ struct MenuBarContentView: View {
             }
             .disabled(!store.isEnabled || isReplanning)
             .accessibilityHint("Installs or refreshes the next sleep and wake schedule")
+            Link("Built By Geo", destination: Self.projectURL)
+                .font(.caption)
+                .accessibilityHint("Opens the Sleep Scheduler GitHub repository")
             Spacer()
             Text(versionBuildText)
                 .font(.caption2.monospaced())
@@ -226,6 +229,8 @@ struct MenuBarContentView: View {
             .accessibilityHint("Closes Sleep Scheduler")
         }
     }
+
+    private static let projectURL = URL(string: "https://github.com/gsmbk/SleepScheduler")!
 
     private var versionBuildText: String {
         let info = Bundle.main.infoDictionary
